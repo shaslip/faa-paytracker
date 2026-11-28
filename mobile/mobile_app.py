@@ -3,6 +3,10 @@ import sqlite3
 import requests
 import json
 import os
+import sys
+import threading
+import traceback
+import faulthandler
 from datetime import datetime, timedelta
 
 # --- CONFIGURATION ---
@@ -11,8 +15,127 @@ DEFAULT_IP = "http://10.0.0.77:5000"
 if "ANDROID_ARGUMENT" in os.environ:
     files_dir = os.environ.get("EXTERNAL_FILES_DIR", ".")
     DB_NAME = os.path.join(files_dir, "mobile_data.db")
+    LOG_FILE = os.path.join(files_dir, "crash.log")
 else:
     DB_NAME = "mobile_data.db"
+    LOG_FILE = "crash.log"
+
+# --- CRASH & STARTUP BREADCRUMB LOGGING ---
+_LOG_LOCK = threading.Lock()
+_FAULT_LOG_FH = None
+MAX_LOG_LINES = 250
+
+def _trim_crash_log():
+    try:
+        if not os.path.exists(LOG_FILE):
+            return
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        if len(lines) > MAX_LOG_LINES:
+            with open(LOG_FILE, "w", encoding="utf-8") as f:
+                f.writelines(lines[-MAX_LOG_LINES:])
+    except Exception:
+        pass
+
+def log_event(message):
+    try:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        line = f"[{ts}] [pid={os.getpid()}] {message}\n"
+        with _LOG_LOCK:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+def log_exception(context, exc=None):
+    try:
+        if exc is not None:
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        else:
+            tb = traceback.format_exc()
+        log_event(f"EXCEPTION in {context}:\n{tb.rstrip()}")
+    except Exception:
+        pass
+
+def read_crash_log():
+    try:
+        if not os.path.exists(LOG_FILE):
+            return "(No crash log entries yet.)"
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
+        return text if text else "(Crash log is empty.)"
+    except Exception as err:
+        return f"(Failed to read crash log: {err})"
+
+def clear_crash_log():
+    global _FAULT_LOG_FH
+    try:
+        with _LOG_LOCK:
+            if _FAULT_LOG_FH is not None:
+                try:
+                    faulthandler.disable()
+                    _FAULT_LOG_FH.close()
+                except Exception:
+                    pass
+                _FAULT_LOG_FH = None
+            with open(LOG_FILE, "w", encoding="utf-8") as f:
+                f.write("")
+            try:
+                _FAULT_LOG_FH = open(LOG_FILE, "a", encoding="utf-8")
+                faulthandler.enable(file=_FAULT_LOG_FH, all_threads=True)
+            except Exception:
+                pass
+        log_event("Crash log cleared by user")
+    except Exception:
+        pass
+
+def install_crash_hooks():
+    global _FAULT_LOG_FH
+    _trim_crash_log()
+    try:
+        _FAULT_LOG_FH = open(LOG_FILE, "a", encoding="utf-8")
+        faulthandler.enable(file=_FAULT_LOG_FH, all_threads=True)
+    except Exception as err:
+        log_event(f"faulthandler.enable skipped: {err}")
+
+    prev_sys_hook = sys.excepthook
+    def _sys_excepthook(exc_type, exc_value, exc_tb):
+        try:
+            tb = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            log_event(f"UNCAUGHT EXCEPTION:\n{tb.rstrip()}")
+        except Exception:
+            pass
+        if prev_sys_hook:
+            prev_sys_hook(exc_type, exc_value, exc_tb)
+    sys.excepthook = _sys_excepthook
+
+    if hasattr(threading, "excepthook"):
+        prev_thread_hook = threading.excepthook
+        def _thread_excepthook(args):
+            try:
+                tb = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+                t_name = getattr(args.thread, "name", "unknown")
+                log_event(f"UNCAUGHT THREAD EXCEPTION ({t_name}):\n{tb.rstrip()}")
+            except Exception:
+                pass
+            if prev_thread_hook:
+                prev_thread_hook(args)
+        threading.excepthook = _thread_excepthook
+
+    log_event(
+        "=== PROCESS START === "
+        f"cwd={os.getcwd()} db={DB_NAME} log={LOG_FILE} "
+        f"ANDROID_ARGUMENT={'ANDROID_ARGUMENT' in os.environ} "
+        f"EXTERNAL_FILES_DIR={os.environ.get('EXTERNAL_FILES_DIR')} "
+        f"FLET_APP_STORAGE_DATA={os.environ.get('FLET_APP_STORAGE_DATA')}"
+    )
+
+install_crash_hooks()
 
 def init_db():
     conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -68,19 +191,35 @@ def init_db():
     finally:
         conn.close()
 
-def main(page: ft.Page):
-    APP_VERSION = "1.3.9"
+def _main_impl(page: ft.Page):
+    APP_VERSION = "1.3.10"
     UPDATE_URL = "https://raw.githubusercontent.com/shaslip/faa-paytracker/main/mobile/version.json"
+    log_event(f"main() entered | v{APP_VERSION} platform={getattr(page, 'platform', None)}")
+
+    def _on_page_error(e):
+        log_event(f"page.on_error: {getattr(e, 'data', e)}")
+
+    def _on_lifecycle_change(e):
+        state = getattr(e, "state", None) or getattr(e, "data", "")
+        log_event(f"lifecycle: {state}")
+
+    page.on_error = _on_page_error
+    page.on_app_lifecycle_state_change = _on_lifecycle_change
+
     page.title = "FAA PayTracker"
     page.theme_mode = ft.ThemeMode.LIGHT
     page.window_width = 400
     page.window_height = 800
     
+    log_event("startup: init_db()")
     init_db()
+    log_event("startup: init_db() ok")
 
     # --- SETTINGS LOGIC ---
+    log_event("startup: client_storage.get('server_ip')")
     stored_ip = page.client_storage.get("server_ip")
     current_ip = stored_ip if stored_ip else DEFAULT_IP
+    log_event(f"startup: client_storage ok (has_ip={bool(stored_ip)})")
 
     def get_url():
         return current_ip
@@ -98,12 +237,79 @@ def main(page: ft.Page):
         lbl_status.color = "blue"
         page.update()
 
+    # --- CRASH LOG VIEWER DIALOG ---
+    txt_crash_log = ft.Text(
+        value="",
+        size=10,
+        font_family="monospace",
+        selectable=True,
+    )
+    lbl_log_status = ft.Text(value="", size=11, color=ft.Colors.BLUE_700)
+
+    def refresh_crash_log(e=None):
+        txt_crash_log.value = read_crash_log()
+        lbl_log_status.value = ""
+        page.update()
+
+    def open_crash_log(e):
+        settings_dialog.open = False
+        txt_crash_log.value = read_crash_log()
+        lbl_log_status.value = ""
+        log_dialog.open = True
+        page.update()
+
+    def copy_crash_log(e):
+        try:
+            page.set_clipboard(txt_crash_log.value or "")
+            lbl_log_status.value = "Copied to clipboard!"
+            lbl_log_status.color = ft.Colors.GREEN_700
+        except Exception as err:
+            lbl_log_status.value = f"Copy failed: {err}"
+            lbl_log_status.color = ft.Colors.RED_700
+        page.update()
+
+    def clear_crash_log_click(e):
+        clear_crash_log()
+        txt_crash_log.value = read_crash_log()
+        lbl_log_status.value = "Log cleared."
+        lbl_log_status.color = ft.Colors.ORANGE_800
+        page.update()
+
+    log_dialog = ft.AlertDialog(
+        title=ft.Text("Crash & Startup Log", size=16, weight="bold"),
+        inset_padding=ft.padding.symmetric(horizontal=10, vertical=16),
+        content=ft.Container(
+            width=450,
+            height=480,
+            content=ft.Column([
+                lbl_log_status,
+                ft.Container(
+                    expand=True,
+                    bgcolor=ft.Colors.GREY_100,
+                    border=ft.border.all(1, ft.Colors.GREY_300),
+                    border_radius=4,
+                    padding=8,
+                    content=ft.Column([txt_crash_log], scroll=ft.ScrollMode.ADAPTIVE),
+                ),
+            ], spacing=6),
+        ),
+        actions=[
+            ft.TextButton("Refresh", on_click=refresh_crash_log),
+            ft.TextButton("Copy", on_click=copy_crash_log),
+            ft.TextButton("Clear", on_click=clear_crash_log_click),
+            ft.TextButton("Close", on_click=lambda e: setattr(log_dialog, 'open', False) or page.update()),
+        ],
+    )
+    page.overlay.append(log_dialog)
+
     txt_ip = ft.TextField(label="Server URL", value=current_ip)
     settings_dialog = ft.AlertDialog(
         title=ft.Text("Settings"),
         content=ft.Column([
             txt_ip,
             ft.Container(height=10),
+            ft.OutlinedButton("View Crash Log", icon=ft.Icons.BUG_REPORT, on_click=open_crash_log, width=300),
+            ft.Container(height=6),
             ft.Text(f"Version: {APP_VERSION}", size=12, color=ft.Colors.GREY_500)
         ], tight=True, width=300),
         actions=[
@@ -1323,14 +1529,69 @@ def main(page: ft.Page):
         expand=1,
     )
 
+    log_event("startup: page.add(t)")
     page.add(t)
     
     # Load all cached views
-    load_holidays_from_db()
-    load_paystub_summary()
-    load_ytd_summary()
-    load_pending_queue()
-    change_date(None)
+    for _step_name, _step_fn in [
+        ("load_holidays_from_db", load_holidays_from_db),
+        ("load_paystub_summary", load_paystub_summary),
+        ("load_ytd_summary", load_ytd_summary),
+        ("load_pending_queue", load_pending_queue),
+        ("change_date", lambda: change_date(None)),
+    ]:
+        log_event(f"startup: {_step_name}")
+        try:
+            _step_fn()
+        except Exception as err:
+            log_exception(f"startup:{_step_name}", err)
+            lbl_status.value = f"Startup error ({_step_name}): {err}"
+            lbl_status.color = "red"
+            page.update()
+
+    log_event("startup: complete")
+
+
+def main(page: ft.Page):
+    try:
+        _main_impl(page)
+    except Exception as err:
+        log_exception("main()", err)
+        try:
+            page.controls.clear()
+            err_text = read_crash_log()
+            page.add(
+                ft.Container(
+                    padding=16,
+                    content=ft.Column([
+                        ft.Text("App Startup Error", size=20, weight="bold", color=ft.Colors.RED_700),
+                        ft.Text(f"{err}", size=13, color=ft.Colors.RED_900),
+                        ft.ElevatedButton(
+                            "Copy Crash Log",
+                            icon=ft.Icons.COPY,
+                            on_click=lambda e: page.set_clipboard(err_text),
+                        ),
+                        ft.Container(
+                            height=420,
+                            bgcolor=ft.Colors.GREY_100,
+                            border=ft.border.all(1, ft.Colors.GREY_300),
+                            padding=8,
+                            content=ft.Column(
+                                [ft.Text(err_text, size=10, font_family="monospace", selectable=True)],
+                                scroll=ft.ScrollMode.ADAPTIVE,
+                            ),
+                        ),
+                    ], spacing=10),
+                )
+            )
+            page.update()
+        except Exception as ui_err:
+            log_exception("main() fallback UI", ui_err)
+
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    try:
+        ft.app(target=main)
+    except Exception as err:
+        log_exception("ft.app()", err)
+        raise
