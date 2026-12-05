@@ -61,37 +61,80 @@ def render_paystub_html(data, flags=None, mode="actual"):
     </tr>
     ''')
 
+    def opt_val(v, money=True):
+        if v is None or pd.isna(v) or v == "":
+            return ""
+        if isinstance(v, (int, float)):
+            if abs(v) < 0.001:
+                return ""
+            return f"{v:,.2f}" if money else f"{v:.2f}"
+        return str(v)
+
     # --- EARNINGS ---
+    earn_df = data['earnings']
+    has_earn_adj = (
+        not earn_df.empty and (
+            ('amount_adjusted' in earn_df.columns and earn_df['amount_adjusted'].fillna(0.0).abs().sum() > 0.001) or
+            ('hours_adjusted' in earn_df.columns and earn_df['hours_adjusted'].fillna(0.0).abs().sum() > 0.001)
+        )
+    )
+
     parts.append('<tr><td colspan="12" class="blue"><span class="text-align-center cell-title-lg">Earnings</span></td></tr>')
     parts.append('<tr><td colspan="12"><table class="table no-border no-margin-padding">')
-    parts.append('<tr><th class="col-6">Type</th><th class="col-2 text-align-right">Rate</th><th class="col-2 text-align-right">Hours</th><th class="col-2 text-align-right">Current</th></tr>')
-    
-    if not data['earnings'].empty:
-        for _, r in data['earnings'].iterrows():
+    if has_earn_adj:
+        parts.append('<tr><th class="col-4">Type</th><th class="col-1 text-align-right">Rate</th><th class="col-2 text-align-right">Adjusted</th><th class="col-2 text-align-right">ADJ Hours</th><th class="col-1 text-align-right">Hours</th><th class="col-2 text-align-right">Current</th></tr>')
+        for _, r in earn_df.iterrows():
             parts.append(f'''
             <tr>
                 <td>{r['type']}</td>
-                <td class="text-align-right">{val(r['rate'], money=False)}</td>
-                <td class="text-align-right">{val(r['hours_current'], money=False)}</td>
-                <td class="text-align-right">{val(r['amount_current'])}</td>
+                <td class="text-align-right">{opt_val(r.get('rate'), money=False)}</td>
+                <td class="text-align-right">{opt_val(r.get('amount_adjusted'))}</td>
+                <td class="text-align-right">{opt_val(r.get('hours_adjusted'), money=False)}</td>
+                <td class="text-align-right">{opt_val(r.get('hours_current'), money=False)}</td>
+                <td class="text-align-right">{opt_val(r.get('amount_current'))}</td>
             </tr>
             ''')
+    else:
+        parts.append('<tr><th class="col-6">Type</th><th class="col-2 text-align-right">Rate</th><th class="col-2 text-align-right">Hours</th><th class="col-2 text-align-right">Current</th></tr>')
+        if not earn_df.empty:
+            for _, r in earn_df.iterrows():
+                parts.append(f'''
+                <tr>
+                    <td>{r['type']}</td>
+                    <td class="text-align-right">{val(r['rate'], money=False)}</td>
+                    <td class="text-align-right">{val(r['hours_current'], money=False)}</td>
+                    <td class="text-align-right">{val(r['amount_current'])}</td>
+                </tr>
+                ''')
     parts.append('</table></td></tr>')
 
     # --- DEDUCTIONS ---
     if not data['deductions'].empty:
+        ded_df = data['deductions']
+        has_ded_adj = 'amount_adjusted' in ded_df.columns and ded_df['amount_adjusted'].fillna(0.0).abs().sum() > 0.001
         parts.append('<tr><td colspan="12" class="blue"><span class="text-align-center cell-title-lg">Deductions</span></td></tr>')
         parts.append('<tr><td colspan="12"><table class="table no-border no-margin-padding">')
-        parts.append('<tr><th class="col-4">Type</th><th class="col-2 text-align-right">Current</th><th class="col-2 text-align-right">YTD</th></tr>')
-        
-        for _, r in data['deductions'].iterrows():
-             parts.append(f'''
-             <tr>
-                <td>{r['type']}</td>
-                <td class="text-align-right">{val(r['amount_current'])}</td>
-                <td class="text-align-right">{val(r['amount_ytd'])}</td>
-             </tr>
-             ''')
+        if has_ded_adj:
+            parts.append('<tr><th class="col-4">Type</th><th class="col-2 text-align-right">Adjusted</th><th class="col-3 text-align-right">Current</th><th class="col-3 text-align-right">YTD</th></tr>')
+            for _, r in ded_df.iterrows():
+                parts.append(f'''
+                <tr>
+                    <td>{r['type']}</td>
+                    <td class="text-align-right">{opt_val(r.get('amount_adjusted'))}</td>
+                    <td class="text-align-right">{val(r['amount_current'])}</td>
+                    <td class="text-align-right">{val(r['amount_ytd'])}</td>
+                </tr>
+                ''')
+        else:
+            parts.append('<tr><th class="col-4">Type</th><th class="col-2 text-align-right">Current</th><th class="col-2 text-align-right">YTD</th></tr>')
+            for _, r in ded_df.iterrows():
+                parts.append(f'''
+                <tr>
+                    <td>{r['type']}</td>
+                    <td class="text-align-right">{val(r['amount_current'])}</td>
+                    <td class="text-align-right">{val(r['amount_ytd'])}</td>
+                </tr>
+                ''')
         parts.append('</table></td></tr>')
 
     # --- LEAVE ---

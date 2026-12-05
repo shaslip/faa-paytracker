@@ -230,24 +230,48 @@ def save_timesheet_v2(period_ending, df):
     conn.commit()
     conn.close()
 
+def _pick_active_regular_rate(earnings_df):
+    """Picks the current-period Regular rate, ignoring zero-current retro/clawback rows when possible."""
+    if earnings_df.empty:
+        return 0.0
+    reg_rows = earnings_df[
+        earnings_df['type'].str.contains('Regular', case=False, na=False) & (earnings_df['rate'] > 0)
+    ]
+    if reg_rows.empty:
+        return 0.0
+    active_rows = reg_rows[
+        (reg_rows['amount_current'].fillna(0.0) > 0) | (reg_rows['hours_current'].fillna(0.0) > 0)
+    ]
+    if not active_rows.empty:
+        return float(active_rows['rate'].max())
+    return float(reg_rows['rate'].max())
+
 def get_reference_data(current_stub_id):
     """Finds best available rates/deductions (History Fallback Logic for Shutdowns)."""
     conn = get_db()
     curr_earnings = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(current_stub_id,))
-    reg_rows = curr_earnings[curr_earnings['type'].str.contains('Regular', case=False, na=False)]
+    base_rate = _pick_active_regular_rate(curr_earnings)
     
-    if not reg_rows.empty and reg_rows.iloc[0]['rate'] > 0:
-        base_rate = reg_rows.iloc[0]['rate']
+    if base_rate > 0:
         deductions = pd.read_sql("SELECT * FROM deductions WHERE paystub_id = ?", conn, params=(current_stub_id,))
         conn.close()
         return base_rate, deductions, curr_earnings
     
-    last_good = pd.read_sql("SELECT paystub_id, rate FROM earnings WHERE type LIKE '%Regular%' AND rate > 0 ORDER BY id DESC LIMIT 1", conn)
+    last_good = pd.read_sql("""
+        SELECT p.id AS paystub_id
+        FROM paystubs p
+        WHERE EXISTS (
+            SELECT 1 FROM earnings e
+            WHERE e.paystub_id = p.id AND e.type LIKE '%Regular%' AND e.rate > 0
+        )
+        ORDER BY p.period_ending DESC, p.id DESC
+        LIMIT 1
+    """, conn)
     if not last_good.empty:
         ref_id = int(last_good.iloc[0]['paystub_id'])
-        ref_rate = last_good.iloc[0]['rate']
         ref_ded = pd.read_sql("SELECT * FROM deductions WHERE paystub_id = ?", conn, params=(ref_id,))
         ref_earn = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(ref_id,))
+        ref_rate = _pick_active_regular_rate(ref_earn)
         conn.close()
         return ref_rate, ref_ded, ref_earn
 
@@ -267,9 +291,10 @@ def get_all_line_items():
     """Fetches all earnings and deductions history normalized by pay_date."""
     conn = get_db()
     
-    # Fetch Earnings (Added period_ending and pay_period_num)
+    # Fetch Earnings (Added period_ending, pay_period_num, and adjusted fields)
     sql_earn = """
-        SELECT p.pay_date, p.period_ending, p.pay_period_num, e.type, e.amount_current, e.hours_current, e.rate 
+        SELECT p.pay_date, p.period_ending, p.pay_period_num, e.type,
+               e.amount_current, e.amount_adjusted, e.hours_current, e.hours_adjusted, e.rate 
         FROM earnings e 
         JOIN paystubs p ON e.paystub_id = p.id 
         ORDER BY p.pay_date
@@ -278,7 +303,8 @@ def get_all_line_items():
     
     # Fetch Deductions
     sql_ded = """
-        SELECT p.pay_date, p.period_ending, p.pay_period_num, d.type, d.amount_current 
+        SELECT p.pay_date, p.period_ending, p.pay_period_num, d.type,
+               d.amount_current, d.amount_adjusted 
         FROM deductions d 
         JOIN paystubs p ON d.paystub_id = p.id 
         ORDER BY p.pay_date

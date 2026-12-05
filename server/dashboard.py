@@ -275,7 +275,7 @@ with tab_audit:
                         row['OJTI'], row['CIC'], std_sched
                     )
                     bucket_rows.append(b)
-                buckets = pd.DataFrame(bucket_rows, columns=["Regular", "Overtime", "Night", "Sunday", "Holiday", "Hol_Leave", "OJTI", "CIC"])
+                buckets = pd.DataFrame(bucket_rows, columns=["Regular", "Overtime", "Night", "Sunday", "Holiday", "Hol_Leave", "Leave_Hrs", "OJTI", "CIC"])
 
                 # D. Setup Metadata
                 if act_data:
@@ -389,7 +389,7 @@ with tab_audit:
         # If Projected (any negative ID) and no calculation yet, run a default one
         if not exp_data and sel_id < 0:
              ref_rate, ref_ded, ref_earn = models.get_reference_data(sel_id)
-             empty_buckets = pd.DataFrame(columns=["Regular", "Overtime", "Night", "Sunday", "Holiday", "Hol_Leave", "OJTI", "CIC"])
+             empty_buckets = pd.DataFrame(columns=["Regular", "Overtime", "Night", "Sunday", "Holiday", "Hol_Leave", "Leave_Hrs", "OJTI", "CIC"])
              
              dummy_stub = {
                 'agency': 'Federal Aviation Administration',
@@ -537,23 +537,21 @@ with tab_graphs:
         df_earn['pay_date'] = pd.to_datetime(df_earn['pay_date'])
         df_ded['pay_date'] = pd.to_datetime(df_ded['pay_date'])
 
-        # Helper to convert "HH:MM" string hours to float for Rate Math
-        def parse_hours(val):
-            if isinstance(val, str) and ":" in val:
-                parts = val.split(":")
-                return float(parts[0]) + float(parts[1])/60.0
-            return float(val) if val else 0.0
-
-        df_earn['hours_float'] = df_earn['hours_current'].apply(parse_hours)
+        # Convert Employee Express HH.MM hours to decimal hours and include Adjusted amounts
+        df_earn['amount_adjusted'] = df_earn['amount_adjusted'].fillna(0.0) if 'amount_adjusted' in df_earn.columns else 0.0
+        df_earn['amount_total'] = df_earn['amount_current'].fillna(0.0) + df_earn['amount_adjusted']
+        df_earn['hours_float'] = df_earn['hours_current'].apply(logic.ee_hmm_to_hours)
+        df_ded['amount_adjusted'] = df_ded['amount_adjusted'].fillna(0.0) if 'amount_adjusted' in df_ded.columns else 0.0
+        df_ded['amount_total'] = df_ded['amount_current'].fillna(0.0) + df_ded['amount_adjusted']
 
         # ==========================================
         # SECTION 1: EARNINGS & OVERTIME MATH
         # ==========================================
         st.subheader("Earnings Analysis")
 
-        # Pivot the data so we have columns for every earnings type (e.g., 'Regular', 'True Overtime')
-        # We aggregate by 'sum' in case there are split lines, though usually there's 1 per date.
-        pivot_amt = df_earn.pivot_table(index='pay_date', columns='type', values='amount_current', aggfunc='sum').fillna(0)
+        # Pivot total cash paid per date (Current + Adjusted), while keeping current-only pivots for hourly OT rate math
+        pivot_amt = df_earn.pivot_table(index='pay_date', columns='type', values='amount_total', aggfunc='sum').fillna(0)
+        pivot_curr_amt = df_earn.pivot_table(index='pay_date', columns='type', values='amount_current', aggfunc='sum').fillna(0)
         pivot_hrs = df_earn.pivot_table(index='pay_date', columns='type', values='hours_float', aggfunc='sum').fillna(0)
         
         # --- CUSTOM CALCULATION: Adjusted Overtime (OT + FLSA) ---
@@ -565,16 +563,17 @@ with tab_graphs:
 
         # If the columns exist, create the combined metric
         if col_ot in pivot_amt.columns:
-            # 1. Calculate Total OT Pay (OT + FLSA)
+            # 1. Calculate Total OT Pay (OT + FLSA) including any retro adjustments
             flsa_amt = pivot_amt[col_flsa] if col_flsa in pivot_amt.columns else 0.0
             pivot_amt[col_total_ot] = pivot_amt[col_ot] + flsa_amt
             
-            # 2. Calculate Real Rate: (OT + FLSA) / OT Hours
-            # We use a safe division to avoid divide-by-zero errors
+            # 2. Calculate Real Rate strictly from current-period OT pay / current-period OT hours so retro lump sums don't spike $/hr
+            curr_ot_amt = pivot_curr_amt[col_ot] if col_ot in pivot_curr_amt.columns else 0.0
+            curr_flsa_amt = pivot_curr_amt[col_flsa] if col_flsa in pivot_curr_amt.columns else 0.0
             ot_hours = pivot_hrs[col_ot]
             # Replace 0 hours with NaN temporarily to prevent infinite rates in the graph
             safe_hours = ot_hours.replace(0, pd.NA)
-            pivot_amt[col_real_rate] = pivot_amt[col_total_ot] / safe_hours
+            pivot_amt[col_real_rate] = (curr_ot_amt + curr_flsa_amt) / safe_hours
 
         # --- CONTROLS ---
         # Default selections: Gross Pay (from metadata if available, otherwise sum pivot)
@@ -615,7 +614,7 @@ with tab_graphs:
         # ==========================================
         st.subheader("Deductions Analysis")
         
-        pivot_ded = df_ded.pivot_table(index='pay_date', columns='type', values='amount_current', aggfunc='sum').fillna(0)
+        pivot_ded = df_ded.pivot_table(index='pay_date', columns='type', values='amount_total', aggfunc='sum').fillna(0)
         
         ded_cols = list(pivot_ded.columns)
         
@@ -646,57 +645,67 @@ with tab_graphs:
         # 1. Select Tax Year
         tax_year = st.selectbox("Select Tax Year", [current_year - 1, current_year], index=0, key="tax_year_select_graphs")
 
-        # 2. Filter by Year (using already fetched df_earn)
-        df_tax = df_earn[df_earn['pay_date'].dt.year == tax_year].copy()
+        # 2. Filter by Year (using already fetched df_earn, aggregated per pay_date + type to net +/- retro lines)
+        df_tax_raw = df_earn[df_earn['pay_date'].dt.year == tax_year].copy()
 
-        if not df_tax.empty:
+        if not df_tax_raw.empty:
+            df_tax = (
+                df_tax_raw.groupby(['pay_date', 'type'], as_index=False)
+                .agg(
+                    amount_current=('amount_current', 'sum'),
+                    amount_adjusted=('amount_adjusted', 'sum'),
+                    amount_total=('amount_total', 'sum'),
+                )
+            )
             # 3. Calculate Deductible Portion
             # Logic: 
-            # - If "Overtime" (1.5x) -> Divide by 3 to get the 0.5x premium.
+            # - If "Overtime" (1.5x) -> Divide by 3 to get the 0.5x premium (excludes FAA "True Overtime", which is 1.0x base).
             # - If "FLSA Premium" (0.5x) -> Take 100% (it's already the premium).
             # - If "Double" (2.0x) -> Divide by 4 (to get 0.5x premium), if applicable.
             
             def calculate_deductible(row):
                 t = row['type'].lower()
-                amt = row['amount_current']
+                amt = row['amount_total']
                 
                 if "double" in t:
                     return amt / 4.0 # 2.0x -> 0.5x
                 elif "flsa" in t and "premium" in t:
                     return amt       # Already 0.5x
-                elif "overtime" in t:
-                    return amt / 3.0 # 1.5x -> 0.5x
+                elif "overtime" in t and "true" not in t:
+                    return amt / 3.0 # Bundled 1.5x -> 0.5x
                 return 0.0
 
             df_tax['Deductible_Amount'] = df_tax.apply(calculate_deductible, axis=1)
             
-            # Filter down to only rows that generated a deduction
-            qualified_rows = df_tax[df_tax['Deductible_Amount'] > 0.01].copy()
+            # Total OT cash paid (True Overtime 1.0x + FLSA Premium 0.5x + any bundled OT) vs Deductible 0.5x FLSA portion
+            ot_cash_rows = df_tax[df_tax['type'].str.lower().str.contains('overtime|flsa|double', regex=True, na=False)]
+            qualified_rows = df_tax[df_tax['Deductible_Amount'].abs() > 0.01].copy()
             
             total_deduction = qualified_rows['Deductible_Amount'].sum()
-            total_gross_ot = qualified_rows['amount_current'].sum()
+            total_gross_ot = ot_cash_rows['amount_total'].sum()
 
             # 4. Display
             m1, m2 = st.columns(2)
             m1.metric(
                 label="Total Overtime Gross Paid",
                 value=f"${total_gross_ot:,.2f}",
-                help="The total cash amount you received for overtime lines."
+                help="The total cash amount you received for overtime lines (True Overtime + FLSA Premium, including retro adjustments)."
             )
             m2.metric(
                 label="📉 Deductible Compensation",
                 value=f"${total_deduction:,.2f}",
                 delta="Enter this amount",
                 delta_color="normal",
-                help="This is the 'half' (premium) portion of your overtime."
+                help="This is the 'half' (0.5x FLSA premium) portion of your overtime."
             )
 
             with st.expander("Show Calculation Details"):
                 st.dataframe(
-                    qualified_rows[['pay_date', 'type', 'amount_current', 'Deductible_Amount']].sort_values('pay_date'),
+                    qualified_rows[['pay_date', 'type', 'amount_current', 'amount_adjusted', 'Deductible_Amount']].sort_values('pay_date'),
                     width='stretch',
                     column_config={
-                        "amount_current": st.column_config.NumberColumn("Gross Pay", format="$%.2f"),
+                        "amount_current": st.column_config.NumberColumn("Current Pay", format="$%.2f"),
+                        "amount_adjusted": st.column_config.NumberColumn("Retro Adjusted", format="$%.2f"),
                         "Deductible_Amount": st.column_config.NumberColumn("Deductible (0.5x)", format="$%.2f")
                     }
                 )
@@ -788,8 +797,14 @@ with tab_ytd:
                     mask_earn = (df_earn['pay_date'].dt.date >= start_date) & (df_earn['pay_date'].dt.date <= end_date)
                     filt_earn = df_earn[mask_earn].copy()
 
-                filt_earn['hours_float'] = filt_earn['hours_current'].apply(parse_hours)
-                ytd_earn = filt_earn.groupby('type').agg(Amount=('amount_current', 'sum'), Hours=('hours_float', 'sum')).reset_index()
+                filt_earn['amount_total'] = filt_earn['amount_current'].fillna(0.0) + (
+                    filt_earn['amount_adjusted'].fillna(0.0) if 'amount_adjusted' in filt_earn.columns else 0.0
+                )
+                filt_earn['hours_float'] = (
+                    filt_earn['hours_current'].apply(logic.ee_hmm_to_hours) +
+                    (filt_earn['hours_adjusted'].apply(logic.ee_hmm_to_hours) if 'hours_adjusted' in filt_earn.columns else 0.0)
+                )
+                ytd_earn = filt_earn.groupby('type').agg(Amount=('amount_total', 'sum'), Hours=('hours_float', 'sum')).reset_index()
                 ytd_earn = ytd_earn.sort_values(by='Amount', ascending=False)
             else:
                 ytd_earn = pd.DataFrame()
@@ -808,7 +823,10 @@ with tab_ytd:
                     mask_ded = (df_ded['pay_date'].dt.date >= start_date) & (df_ded['pay_date'].dt.date <= end_date)
                     filt_ded = df_ded[mask_ded].copy()
 
-                ytd_ded = filt_ded.groupby('type').agg(Amount=('amount_current', 'sum')).reset_index()
+                filt_ded['amount_total'] = filt_ded['amount_current'].fillna(0.0) + (
+                    filt_ded['amount_adjusted'].fillna(0.0) if 'amount_adjusted' in filt_ded.columns else 0.0
+                )
+                ytd_ded = filt_ded.groupby('type').agg(Amount=('amount_total', 'sum')).reset_index()
                 ytd_ded = ytd_ded.sort_values(by='Amount', ascending=False)
             else:
                 ytd_ded = pd.DataFrame()

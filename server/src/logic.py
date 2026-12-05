@@ -3,6 +3,7 @@ import models
 import math
 import json
 import os
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta
 
 def load_holidays():
@@ -16,6 +17,26 @@ def load_holidays():
     return {}
 
 # --- 1. Create a ledger to track missed government payments ---
+def calc_recomp_rate_adjustment(earnings_df):
+    """
+    Returns net retroactive rate-repricing dollars (where net adjusted hours per earning type == 0,
+    excluding Shutdown/Advance lines) so prior-period pay raises don't skew the Shutdown Ledger.
+    """
+    if earnings_df is None or earnings_df.empty or 'amount_adjusted' not in earnings_df.columns:
+        return 0.0
+    recomp_total = 0.0
+    for e_type, grp in earnings_df.groupby('type', dropna=False):
+        t_lower = str(e_type or "").lower()
+        if any(k in t_lower for k in ("shutdn", "shutdown", "advance")):
+            continue
+        net_adj_amt = grp['amount_adjusted'].fillna(0.0).sum()
+        if abs(net_adj_amt) < 0.001:
+            continue
+        net_adj_hrs = grp['hours_adjusted'].apply(ee_hmm_to_hours).sum() if 'hours_adjusted' in grp.columns else 0.0
+        if abs(net_adj_hrs) < 0.001:
+            recomp_total += net_adj_amt
+    return round(recomp_total, 2)
+
 def generate_shutdown_ledger(stubs_meta, ref_rate, ref_ded, ref_earn, std_sched_ignored):
     ledger = []
     running_balance = 0.0
@@ -56,7 +77,8 @@ def generate_shutdown_ledger(stubs_meta, ref_rate, ref_ded, ref_earn, std_sched_
             buckets = buckets.fillna(0.0)
 
             exp_data = calculate_expected_pay(buckets, cur_rate, stub, pd.DataFrame(), pd.DataFrame(), cur_earn)
-            expected_gross = exp_data['stub']['gross_pay']
+            recomp_adj = calc_recomp_rate_adjustment(cur_earn)
+            expected_gross = round(exp_data['stub']['gross_pay'] + recomp_adj, 2)
             
             diff = stub['gross_pay'] - expected_gross
             status = "✅ Balanced"
@@ -289,6 +311,24 @@ def truncate_hours(val):
     """Truncates to 4 decimal places to match legacy payroll systems."""
     return math.floor(val * 10000) / 10000.0
 
+def ee_hmm_to_hours(val):
+    """Converts Employee Express HH.MM float/string (e.g. 148.40 -> 148h 40m) or 'HH:MM' to decimal hours."""
+    if val is None or pd.isna(val) or val == "":
+        return 0.0
+    if isinstance(val, str) and ":" in val:
+        s = val.strip()
+        sign = -1.0 if s.startswith("-") else 1.0
+        parts = s.lstrip("+-").split(":")
+        return sign * (float(parts[0]) + (float(parts[1]) / 60.0))
+    fv = float(val)
+    if fv == 0.0:
+        return 0.0
+    sign = -1.0 if fv < 0 else 1.0
+    av = abs(fv)
+    h = int(av + 1e-9)
+    m = int(round((av - h) * 100))
+    return sign * (h + (m / 60.0))
+
 def fmt_hours(val):
     if not val or val < 0.001: return ""
     total_minutes = int(round(val * 60))
@@ -299,6 +339,10 @@ def fmt_hours(val):
 def gov_floor(val):
     """Floors to 2 decimal places (cuts off the partial penny) instead of rounding."""
     return math.floor(val * 100) / 100.0
+
+def gov_round(val):
+    """Standard OPM half-up rounding to 2 decimal places (fixes IEEE-754 105.94 * 0.25 = 26.485 -> 26.49)."""
+    return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     
 def calculate_expected_pay(buckets_df, base_rate, actual_meta, ref_deductions, actual_leave, ref_earnings):
     # 1. Truncate all buckets
@@ -314,23 +358,24 @@ def calculate_expected_pay(buckets_df, base_rate, actual_meta, ref_deductions, a
 
     # 2. Aggregate Regular Pay (Worked + Holiday Leave + Annual/Sick/Credit Leave)
     total_reg_hours = truncate_hours(t_reg + t_hol_leave + t_leave_reg)
-    amt_reg_total = round(total_reg_hours * base_rate, 2)
+    amt_reg_total = gov_round(total_reg_hours * base_rate)
     
     # 3. Base Amounts
-    amt_true_ot = round(t_ot * base_rate, 2) if t_ot > 0 else 0.0
+    amt_true_ot = gov_round(t_ot * base_rate) if t_ot > 0 else 0.0
     
     # 4. Differentials
-    r_night = round(base_rate * 0.10, 2)
-    amt_night = round(t_night * r_night, 2)
-    r_sun = round(base_rate * 0.25, 2)
-    amt_sun = round(t_sun * r_sun, 2)
-    amt_hol = round(t_hol_work * base_rate, 2)
+    dec_base = Decimal(str(base_rate))
+    r_night = gov_round(dec_base * Decimal("0.10"))
+    amt_night = gov_round(t_night * r_night)
+    r_sun = gov_round(dec_base * Decimal("0.25"))
+    amt_sun = gov_round(t_sun * r_sun)
+    amt_hol = gov_round(t_hol_work * base_rate)
     
     # 5. OJTI/CIC Calculation
-    r_ojti = round(base_rate * 0.25, 2)
+    r_ojti = gov_round(dec_base * Decimal("0.25"))
     amt_ojti = gov_floor(t_ojti * r_ojti) 
     
-    r_cic = round(base_rate * 0.10, 2)
+    r_cic = gov_round(dec_base * Decimal("0.10"))
     amt_cic = gov_floor(t_cic * r_cic)
     
     # 6. CIP Logic
@@ -340,12 +385,17 @@ def calculate_expected_pay(buckets_df, base_rate, actual_meta, ref_deductions, a
         cip_row = ref_earnings[ref_earnings['type'].str.contains('Controller Incentive', case=False, na=False)]
         reg_row = ref_earnings[ref_earnings['type'].str.contains('Regular', case=False, na=False)]
         if not cip_row.empty and not reg_row.empty:
-            hist_cip = cip_row.iloc[0]['amount_current']
-            hist_reg = reg_row.iloc[0]['amount_current']
-            if hist_reg > 0:
+            hist_cip = cip_row['amount_current'].fillna(0.0).sum()
+            hist_reg = reg_row['amount_current'].fillna(0.0).sum()
+            if hist_reg > 0 and hist_cip > 0:
                 factor = hist_cip / hist_reg
-                amt_cip = round(amt_reg_total * factor, 2)
-                r_cip = round(base_rate * factor, 2)
+                amt_cip = gov_round(amt_reg_total * factor)
+                active_cip = cip_row[(cip_row['amount_current'].fillna(0.0) > 0) & (cip_row['rate'].fillna(0.0) > 0)]
+                active_reg = reg_row[(reg_row['amount_current'].fillna(0.0) > 0) & (reg_row['rate'].fillna(0.0) > 0)]
+                if not active_cip.empty and not active_reg.empty and abs(base_rate - float(active_reg['rate'].max())) < 0.01:
+                    r_cip = float(active_cip['rate'].max())
+                else:
+                    r_cip = gov_floor(base_rate * factor)
 
     # 7. FLSA Calculation
     amt_flsa = 0.0
@@ -355,11 +405,11 @@ def calculate_expected_pay(buckets_df, base_rate, actual_meta, ref_deductions, a
         hrs = total_reg_hours + t_ot
         if hrs > 0:
             rrp = remun / hrs
-            r_flsa = round(rrp * 0.5, 2)
-            amt_flsa = round(t_ot * r_flsa, 2)
+            r_flsa = gov_round(rrp * 0.5)
+            amt_flsa = gov_round(t_ot * r_flsa)
 
     # 8. Calculate Gross & Deductions
-    gross = amt_reg_total + amt_true_ot + amt_flsa + amt_night + amt_sun + amt_hol + amt_cip + amt_ojti + amt_cic
+    gross = gov_round(amt_reg_total + amt_true_ot + amt_flsa + amt_night + amt_sun + amt_hol + amt_cip + amt_ojti + amt_cic)
     
     deduction_rows = []
     total_deducs = 0.0
@@ -384,16 +434,17 @@ def calculate_expected_pay(buckets_df, base_rate, actual_meta, ref_deductions, a
             total_deducs += new_amt
 
     d_df = pd.DataFrame(deduction_rows)
-    net = gross - total_deducs
+    total_deducs = gov_round(total_deducs)
+    net = gov_round(gross - total_deducs)
 
     # 9. Build Earnings Rows
     def get_ref_ytd(type_name, new_current):
         if ref_earnings.empty: return new_current
         match = ref_earnings[ref_earnings['type'].str.contains(type_name, case=False, regex=False, na=False)]
         if not match.empty:
-            r_ytd = match.iloc[0]['amount_ytd']
-            r_curr = match.iloc[0]['amount_current']
-            if r_ytd is not None and r_ytd > 0.01:
+            r_ytd = match['amount_ytd'].max()
+            r_curr = match['amount_current'].fillna(0.0).sum()
+            if r_ytd is not None and pd.notna(r_ytd) and r_ytd > 0.01:
                 return round(r_ytd - r_curr + new_current, 2)
         return None 
 

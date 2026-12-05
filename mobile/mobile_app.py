@@ -1006,43 +1006,101 @@ def _main_impl(page: ft.Page):
                 ),
             )
 
+        def _opt_money(v):
+            if v is None: return ""
+            try:
+                fv = float(v)
+                return "" if abs(fv) < 0.001 else f"{fv:,.2f}"
+            except Exception:
+                return ""
+
+        def _opt_num(v):
+            if v is None: return ""
+            try:
+                fv = float(v)
+                return "" if abs(fv) < 0.001 else f"{fv:.2f}"
+            except Exception:
+                return ""
+
         if earnings:
+            has_earn_adj = any(abs(float(r.get("amount_adjusted") or 0.0)) > 0.001 for r in earnings)
             paystub_dialog_content.controls.append(_section_header("Earnings"))
-            paystub_dialog_content.controls.append(
-                ft.Row([
-                    ft.Text("Type", size=10, weight="bold", expand=True),
-                    num_cell("Rate", 50, bold=True),
-                    num_cell("Hrs", 44, bold=True),
-                    num_cell("Current", 72, bold=True),
-                ], spacing=4)
-            )
-            for r in earnings:
+            if has_earn_adj:
                 paystub_dialog_content.controls.append(
                     ft.Row([
-                        ft.Text(str(r.get("type", "")), size=11, expand=True),
-                        num_cell(_fmt_num(r.get("rate")), 50),
-                        num_cell(_fmt_num(r.get("hours_current")), 44),
-                        num_cell(_fmt_money(r.get("amount_current")), 72),
+                        ft.Text("Type", size=10, weight="bold", expand=True),
+                        num_cell("Rate", 42, bold=True),
+                        num_cell("Adj", 68, bold=True),
+                        num_cell("Hrs", 38, bold=True),
+                        num_cell("Current", 64, bold=True),
+                    ], spacing=3)
+                )
+                for r in earnings:
+                    paystub_dialog_content.controls.append(
+                        ft.Row([
+                            ft.Text(str(r.get("type", "")), size=10, expand=True),
+                            num_cell(_opt_num(r.get("rate")), 42),
+                            num_cell(_opt_money(r.get("amount_adjusted")), 68),
+                            num_cell(_opt_num(r.get("hours_current")), 38),
+                            num_cell(_opt_money(r.get("amount_current")), 64),
+                        ], spacing=3)
+                    )
+            else:
+                paystub_dialog_content.controls.append(
+                    ft.Row([
+                        ft.Text("Type", size=10, weight="bold", expand=True),
+                        num_cell("Rate", 50, bold=True),
+                        num_cell("Hrs", 44, bold=True),
+                        num_cell("Current", 72, bold=True),
                     ], spacing=4)
                 )
+                for r in earnings:
+                    paystub_dialog_content.controls.append(
+                        ft.Row([
+                            ft.Text(str(r.get("type", "")), size=11, expand=True),
+                            num_cell(_fmt_num(r.get("rate")), 50),
+                            num_cell(_fmt_num(r.get("hours_current")), 44),
+                            num_cell(_fmt_money(r.get("amount_current")), 72),
+                        ], spacing=4)
+                    )
 
         if deductions:
+            has_ded_adj = any(abs(float(r.get("amount_adjusted") or 0.0)) > 0.001 for r in deductions)
             paystub_dialog_content.controls.append(_section_header("Deductions"))
-            paystub_dialog_content.controls.append(
-                ft.Row([
-                    ft.Text("Type", size=10, weight="bold", expand=True),
-                    num_cell("Current", 70, bold=True),
-                    num_cell("YTD", 78, bold=True),
-                ], spacing=4)
-            )
-            for r in deductions:
+            if has_ded_adj:
                 paystub_dialog_content.controls.append(
                     ft.Row([
-                        ft.Text(str(r.get("type", "")), size=11, expand=True),
-                        num_cell(_fmt_money(r.get("amount_current")), 70),
-                        num_cell(_fmt_money(r.get("amount_ytd")), 78),
+                        ft.Text("Type", size=10, weight="bold", expand=True),
+                        num_cell("Adj", 56, bold=True),
+                        num_cell("Current", 64, bold=True),
+                        num_cell("YTD", 72, bold=True),
+                    ], spacing=3)
+                )
+                for r in deductions:
+                    paystub_dialog_content.controls.append(
+                        ft.Row([
+                            ft.Text(str(r.get("type", "")), size=10, expand=True),
+                            num_cell(_opt_money(r.get("amount_adjusted")), 56),
+                            num_cell(_fmt_money(r.get("amount_current")), 64),
+                            num_cell(_fmt_money(r.get("amount_ytd")), 72),
+                        ], spacing=3)
+                    )
+            else:
+                paystub_dialog_content.controls.append(
+                    ft.Row([
+                        ft.Text("Type", size=10, weight="bold", expand=True),
+                        num_cell("Current", 70, bold=True),
+                        num_cell("YTD", 78, bold=True),
                     ], spacing=4)
                 )
+                for r in deductions:
+                    paystub_dialog_content.controls.append(
+                        ft.Row([
+                            ft.Text(str(r.get("type", "")), size=11, expand=True),
+                            num_cell(_fmt_money(r.get("amount_current")), 70),
+                            num_cell(_fmt_money(r.get("amount_ytd")), 78),
+                        ], spacing=4)
+                    )
 
         if leave:
             paystub_dialog_content.controls.append(_section_header("Leave"))

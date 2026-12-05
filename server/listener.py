@@ -320,6 +320,8 @@ def _serialize_paystub(stub_id: int):
             earnings.append({
                 "type": _clean_val(r['type']),
                 "rate": _clean_val(r['rate']),
+                "hours_adjusted": _clean_val(r['hours_adjusted']) if 'hours_adjusted' in r.index else 0.0,
+                "amount_adjusted": _clean_val(r['amount_adjusted']) if 'amount_adjusted' in r.index else 0.0,
                 "hours_current": _clean_val(r['hours_current']),
                 "amount_current": _clean_val(r['amount_current']),
                 "amount_ytd": _clean_val(r['amount_ytd']),
@@ -330,6 +332,7 @@ def _serialize_paystub(stub_id: int):
         for _, r in full_data['deductions'].iterrows():
             deductions.append({
                 "type": _clean_val(r['type']),
+                "amount_adjusted": _clean_val(r['amount_adjusted']) if 'amount_adjusted' in r.index else 0.0,
                 "amount_current": _clean_val(r['amount_current']),
                 "amount_ytd": _clean_val(r['amount_ytd']),
             })
@@ -423,22 +426,25 @@ async def get_ytd_stats(year: Optional[int] = None):
         int(df_ded['pay_date'].nunique()) if not df_ded.empty else 0
     )
     
-    def parse_hours(val):
-        if isinstance(val, str) and ":" in val:
-            parts = val.split(":")
-            return float(parts[0]) + float(parts[1]) / 60.0
-        return float(val) if pd.notna(val) else 0.0
-        
     earn_data = []
     if not df_earn.empty:
-        df_earn['hours_float'] = df_earn['hours_current'].apply(parse_hours)
-        ytd_earn = df_earn.groupby('type').agg(Amount=('amount_current', 'sum'), Hours=('hours_float', 'sum')).reset_index()
+        df_earn['amount_total'] = df_earn['amount_current'].fillna(0.0) + (
+            df_earn['amount_adjusted'].fillna(0.0) if 'amount_adjusted' in df_earn.columns else 0.0
+        )
+        df_earn['hours_float'] = (
+            df_earn['hours_current'].apply(logic.ee_hmm_to_hours) +
+            (df_earn['hours_adjusted'].apply(logic.ee_hmm_to_hours) if 'hours_adjusted' in df_earn.columns else 0.0)
+        )
+        ytd_earn = df_earn.groupby('type').agg(Amount=('amount_total', 'sum'), Hours=('hours_float', 'sum')).reset_index()
         ytd_earn = ytd_earn.sort_values(by='Amount', ascending=False)
         earn_data = ytd_earn.to_dict('records')
         
     ded_data = []
     if not df_ded.empty:
-        ytd_ded = df_ded.groupby('type').agg(Amount=('amount_current', 'sum')).reset_index()
+        df_ded['amount_total'] = df_ded['amount_current'].fillna(0.0) + (
+            df_ded['amount_adjusted'].fillna(0.0) if 'amount_adjusted' in df_ded.columns else 0.0
+        )
+        ytd_ded = df_ded.groupby('type').agg(Amount=('amount_total', 'sum')).reset_index()
         ytd_ded = ytd_ded.sort_values(by='Amount', ascending=False)
         ded_data = ytd_ded.to_dict('records')
         
