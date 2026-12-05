@@ -37,66 +37,200 @@ def calc_recomp_rate_adjustment(earnings_df):
             recomp_total += net_adj_amt
     return round(recomp_total, 2)
 
-def generate_shutdown_ledger(stubs_meta, ref_rate, ref_ded, ref_earn, std_sched_ignored):
-    ledger = []
+SETTLED_TOLERANCE = 5.0
+
+def _is_shortfall_stub(row, idx):
+    shutdown_leave_hrs = float(row.get('shutdown_leave_hrs') or 0.0)
+    gross_pay = float(row.get('gross_pay') or 0.0)
+    base_hrs = float(row.get('base_hrs') or 0.0)
+    lwop_hrs = float(row.get('lwop_hrs') or 0.0)
+    ts_lwop_days = int(row.get('ts_lwop_days') or 0)
+
+    if shutdown_leave_hrs > 0.01:
+        return True
+    if gross_pay <= 0.01:
+        return True
+    if idx > 0 and (base_hrs + lwop_hrs + (ts_lwop_days * 10.0)) < 79.9:
+        return True
+    return False
+
+def _has_shutdown_retro(row):
+    return float(row.get('shutdown_retro_hrs') or 0.0) > 0.001
+
+def _effective_actual_gross(stub_gross, own_earn):
+    if own_earn is not None and not own_earn.empty and 'type' in own_earn.columns:
+        adv_mask = own_earn['type'].astype(str).str.lower().str.strip() == 'advance pay'
+        adv_amt = (
+            own_earn.loc[adv_mask, 'amount_current'].fillna(0.0).sum()
+            + own_earn.loc[adv_mask, 'amount_adjusted'].fillna(0.0).sum()
+        )
+        total_earn = own_earn['amount_current'].fillna(0.0).sum() + own_earn['amount_adjusted'].fillna(0.0).sum()
+        if adv_amt > 0 and abs(total_earn - float(stub_gross)) <= 0.02:
+            return round(float(stub_gross) - adv_amt, 2)
+    return round(float(stub_gross), 2)
+
+def _format_episode_label(start_pe, end_pe):
+    s_dt = datetime.strptime(start_pe, "%Y-%m-%d")
+    e_dt = datetime.strptime(end_pe, "%Y-%m-%d")
+    s_lbl = s_dt.strftime("%b %Y")
+    e_lbl = e_dt.strftime("%b %Y")
+    return s_lbl if s_lbl == e_lbl else f"{s_lbl} – {e_lbl}"
+
+def _evaluate_shutdown_stub(stub_row, own_earn):
+    pe = stub_row['period_ending']
+    cur_rate, _, ref_earn = models.get_reference_data(int(stub_row['id']))
+    pe_date = datetime.strptime(pe, "%Y-%m-%d")
+    hist_sched = models.get_user_schedule(pe_date.year).set_index('day_of_week')
+
+    ts_v2 = models.load_timesheet_v2(pe)
+    bucket_rows = []
+    for _, row in ts_v2.iterrows():
+        s_raw = row['Start']
+        e_raw = row['End']
+        s_obj = pd.to_datetime(s_raw, format='%H:%M').time() if pd.notna(s_raw) and str(s_raw).strip() != "None" and str(s_raw).strip() != "" else None
+        e_obj = pd.to_datetime(e_raw, format='%H:%M').time() if pd.notna(e_raw) and str(e_raw).strip() != "None" and str(e_raw).strip() != "" else None
+
+        # --- THIS LINE DEFINES 'b' ---
+        b = calculate_daily_breakdown(
+            row['Date'], s_obj, e_obj, row['Leave_Type'],
+            row['OJTI'], row['CIC'], hist_sched
+        )
+        bucket_rows.append(b)
+
+    # Use the correct columns including Leave_Hrs
+    cols = ["Regular", "Overtime", "Night", "Sunday", "Holiday", "Hol_Leave", "Leave_Hrs", "OJTI", "CIC"]
+    buckets = pd.DataFrame(bucket_rows, columns=cols).fillna(0.0)
+
+    exp_data = calculate_expected_pay(buckets, cur_rate, dict(stub_row), pd.DataFrame(), pd.DataFrame(), ref_earn)
+    recomp_adj = calc_recomp_rate_adjustment(own_earn)
+    return round(exp_data['stub']['gross_pay'] + recomp_adj, 2)
+
+def detect_shutdown_episodes(stubs_signals_df=None, reconciled_map=None):
+    """
+    Detects discrete government shutdown episodes chronologically and reconciles each
+    until all backpay is received (or the episode is manually marked reconciled).
+    """
+    if stubs_signals_df is None:
+        stubs_signals_df = models.get_shutdown_stub_signals()
+    if stubs_signals_df is None or stubs_signals_df.empty:
+        return []
+    if reconciled_map is None:
+        reconciled_map = models.get_reconciled_shutdowns()
+
+    rows_list = [row for _, row in stubs_signals_df.sort_values('period_ending', ascending=True).iterrows()]
+    n = len(rows_list)
+    episodes = []
+
+    in_episode = False
+    ep_start = None
+    ep_rows = []
     running_balance = 0.0
-    
-    sorted_stubs = stubs_meta.sort_values('period_ending', ascending=True)
+    peak_owed = 0.0
+    ep_has_sched = False
+    last_shortfall = False
 
-    for _, stub in sorted_stubs.iterrows():
-        pe = stub['period_ending']
-        cur_rate, cur_ded, cur_earn = models.get_reference_data(stub['id'])
-        pe_date = datetime.strptime(pe, "%Y-%m-%d")
-        hist_sched = models.get_user_schedule(pe_date.year).set_index('day_of_week')
-
-        is_audited = models.has_saved_timesheet(pe) 
-
-        if not is_audited:
-            expected_gross = stub['gross_pay']
-            diff = 0.0
-            status = "⚪ Unaudited"
-        else:
-            ts_v2 = models.load_timesheet_v2(pe)
-            bucket_rows = []
-            for _, row in ts_v2.iterrows():
-                s_raw = row['Start']
-                e_raw = row['End']
-                s_obj = pd.to_datetime(s_raw, format='%H:%M').time() if pd.notna(s_raw) and str(s_raw).strip() != "None" and str(s_raw).strip() != "" else None
-                e_obj = pd.to_datetime(e_raw, format='%H:%M').time() if pd.notna(e_raw) and str(e_raw).strip() != "None" and str(e_raw).strip() != "" else None
-                
-                # --- THIS LINE DEFINES 'b' ---
-                b = calculate_daily_breakdown(
-                    row['Date'], s_obj, e_obj, row['Leave_Type'], 
-                    row['OJTI'], row['CIC'], hist_sched
-                )
-                bucket_rows.append(b)
-            
-            # Use the correct columns including Leave_Hrs
-            cols = ["Regular", "Overtime", "Night", "Sunday", "Holiday", "Hol_Leave", "Leave_Hrs", "OJTI", "CIC"]
-            buckets = pd.DataFrame(bucket_rows, columns=cols)
-            buckets = buckets.fillna(0.0)
-
-            exp_data = calculate_expected_pay(buckets, cur_rate, stub, pd.DataFrame(), pd.DataFrame(), cur_earn)
-            recomp_adj = calc_recomp_rate_adjustment(cur_earn)
-            expected_gross = round(exp_data['stub']['gross_pay'] + recomp_adj, 2)
-            
-            diff = stub['gross_pay'] - expected_gross
-            status = "✅ Balanced"
-            
-            if diff < -1.0: status = "🔴 Gov Owes You"
-            elif diff > 1.0: status = "🟢 Backpay/Surplus"
-
-        running_balance += diff
-        ledger.append({
-            "Period Ending": pe,
-            "Expected": expected_gross,
-            "Actual": stub['gross_pay'],
-            "Diff": diff,
-            "Balance": running_balance,
-            "Status": status
+    def _finalize_episode(is_active, is_settled, settled_reason):
+        ep_end = ep_rows[-1]['Period Ending']
+        final_bal = round(running_balance, 2) if ep_has_sched else 0.0
+        episodes.append({
+            "episode_start": ep_start,
+            "episode_end": ep_end,
+            "label": _format_episode_label(ep_start, ep_end),
+            "is_active": is_active,
+            "is_settled": is_settled,
+            "settled_reason": settled_reason,
+            "can_mark_reconciled": bool(is_active and not last_shortfall),
+            "balance": final_bal,
+            "peak_owed": round(peak_owed, 2),
+            "has_schedule_data": ep_has_sched,
+            "ledger_df": pd.DataFrame(ep_rows),
         })
 
-    return pd.DataFrame(ledger)
+    for idx, stub_row in enumerate(rows_list):
+        pe = stub_row['period_ending']
+        is_shortfall = _is_shortfall_stub(stub_row, idx)
+
+        if not in_episode:
+            if not is_shortfall:
+                continue
+            in_episode = True
+            ep_start = pe
+            ep_rows = []
+            running_balance = 0.0
+            peak_owed = 0.0
+            ep_has_sched = False
+
+        has_saved_ts = bool(stub_row.get('has_saved_ts'))
+        has_year_sched = bool(stub_row.get('has_year_sched'))
+        own_earn = models.get_earnings_for_paystub(int(stub_row['id']))
+        actual_gross = _effective_actual_gross(stub_row['gross_pay'], own_earn)
+
+        if has_saved_ts or has_year_sched:
+            ep_has_sched = True
+            expected_gross = _evaluate_shutdown_stub(stub_row, own_earn)
+            diff = round(actual_gross - expected_gross, 2)
+            running_balance = round(running_balance + diff, 2)
+            if running_balance < 0:
+                peak_owed = max(peak_owed, abs(running_balance))
+
+            suffix = "" if has_saved_ts else " (Std Sched Est.)"
+            if diff < -1.0:
+                status = f"🔴 Gov Owes You{suffix}"
+            elif diff > 1.0:
+                status = f"🟢 Backpay/Surplus{suffix}"
+            else:
+                status = f"✅ Balanced{suffix}"
+
+            ep_rows.append({
+                "Period Ending": pe,
+                "Expected": expected_gross,
+                "Actual": actual_gross,
+                "Diff": diff,
+                "Balance": running_balance,
+                "Status": status,
+            })
+        else:
+            status = "🔴 Shutdown Check (Pre-Tracker)" if is_shortfall else "🟢 Backpay/Adj (Pre-Tracker)"
+            ep_rows.append({
+                "Period Ending": pe,
+                "Expected": None,
+                "Actual": actual_gross,
+                "Diff": None,
+                "Balance": None,
+                "Status": status,
+            })
+
+        last_shortfall = is_shortfall
+        next_has_direct_shutdown = False
+        if idx + 1 < n:
+            nxt_row = rows_list[idx + 1]
+            next_has_direct_shutdown = _is_shortfall_stub(nxt_row, idx + 1) or _has_shutdown_retro(nxt_row)
+
+        manual_end = reconciled_map.get(ep_start)
+        if manual_end and pe >= manual_end and not is_shortfall:
+            _finalize_episode(is_active=False, is_settled=True, settled_reason="manual")
+            in_episode = False
+        elif not ep_has_sched:
+            if not is_shortfall and not next_has_direct_shutdown:
+                _finalize_episode(is_active=False, is_settled=True, settled_reason="historical_unscheduled")
+                in_episode = False
+        else:
+            if not is_shortfall and not next_has_direct_shutdown and running_balance >= -SETTLED_TOLERANCE:
+                _finalize_episode(is_active=False, is_settled=True, settled_reason="auto")
+                in_episode = False
+
+    if in_episode and ep_rows:
+        _finalize_episode(is_active=True, is_settled=False, settled_reason=None)
+
+    return episodes
+
+def generate_shutdown_ledger(stubs_meta, ref_rate, ref_ded, ref_earn, std_sched_ignored):
+    """Returns the ledger DataFrame for the active shutdown episode (or empty DataFrame if none)."""
+    episodes = detect_shutdown_episodes()
+    active_ep = next((ep for ep in reversed(episodes) if ep['is_active']), None)
+    if active_ep is not None:
+        return active_ep['ledger_df']
+    return pd.DataFrame(columns=["Period Ending", "Expected", "Actual", "Diff", "Balance", "Status"])
 
 # --- 2. Audit Math (Leave & Gross/Net) ---
 def run_full_audit(data):
@@ -136,10 +270,26 @@ def run_full_audit(data):
         if abs(calc - end_act) > 1:
             flags[f"leave_{row['type']}_end"] = f"Math Error: {to_dot(s_min):.2f} + {to_dot(e_min):.2f} - {to_dot(u_min):.2f} should be {to_dot(calc):.2f}, stub says {to_dot(end_act):.2f}"
 
-    calc_gross = data['earnings']['amount_current'].sum() + data['earnings']['amount_adjusted'].sum()
-    if abs(calc_gross - stub['gross_pay']) > 0.01:
+    earn_df = data['earnings']
+    calc_gross = earn_df['amount_current'].sum() + earn_df['amount_adjusted'].sum()
+    adv_earn = 0.0
+    if not earn_df.empty and 'type' in earn_df.columns:
+        adv_mask = earn_df['type'].astype(str).str.lower().str.strip() == 'advance pay'
+        adv_earn = (
+            earn_df.loc[adv_mask, 'amount_current'].fillna(0.0).sum()
+            + earn_df.loc[adv_mask, 'amount_adjusted'].fillna(0.0).sum()
+        )
+
+    # Employee Express lists interim shutdown 'Advance Pay' in Earnings either as a memo excluded
+    # from Gross Pay (2025+) or included in Gross Pay and backed out of Net Pay outside Total Deductions (2019).
+    gross_incl_adv = abs(calc_gross - stub['gross_pay']) <= 0.01
+    gross_excl_adv = adv_earn > 0 and abs((calc_gross - adv_earn) - stub['gross_pay']) <= 0.01
+    if not (gross_incl_adv or gross_excl_adv):
         flags['gross_pay'] = f"Sum ({calc_gross:,.2f}) != Gross ({stub['gross_pay']:,.2f})"
-    if abs((stub['gross_pay'] - stub['total_deductions']) - stub['net_pay']) > 0.01:
+
+    net_std = abs((stub['gross_pay'] - stub['total_deductions']) - stub['net_pay']) <= 0.01
+    net_adv = adv_earn > 0 and gross_incl_adv and abs((stub['gross_pay'] - stub['total_deductions'] - adv_earn) - stub['net_pay']) <= 0.01
+    if not (net_std or net_adv):
         flags['net_pay'] = "Math Error: Gross - Ded != Net"
         
     return flags

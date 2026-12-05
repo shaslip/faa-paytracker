@@ -82,30 +82,18 @@ with tab_audit:
     # ==========================
     # Shutdown Reconciliation
     # ==========================
-    st.header("🏛️ Shutdown Reconciliation")
-    
-    with st.expander("View Cumulative Ledger", expanded=False):
-        # 1. Fetch Data
-        stubs_for_ledger = models.get_paystubs_meta()
-        
-        # 2. Reference Data (Grab most recent for rate estimation)
-        ref_rate, ref_ded, ref_earn = models.get_reference_data(
-            stubs_for_ledger.iloc[0]['id'] if not stubs_for_ledger.empty else 1
-        )
-        
-        # 3. Schedule for Fallbacks (We pass None because logic.py now fetches the correct year per row)
-        std_sched = None
+    shutdown_episodes = logic.detect_shutdown_episodes()
+    active_shutdown = next((ep for ep in reversed(shutdown_episodes) if ep['is_active']), None)
 
-        if not stubs_for_ledger.empty:
-            # 4. Run Logic
-            ledger_df = logic.generate_shutdown_ledger(stubs_for_ledger, ref_rate, ref_ded, ref_earn, std_sched)
+    # Only display Shutdown Reconciliation on Audit & Time during an active, unsettled shutdown
+    if active_shutdown is not None:
+        st.header(f"🏛️ Shutdown Reconciliation ({active_shutdown['label']})")
 
-            # 5. Calculate Metrics
-            # We filter for rows that are NOT 'Unaudited' to get the real debt
-            audited_rows = ledger_df[ledger_df['Status'] != "⚪ Unaudited"]
-            current_balance = audited_rows.iloc[-1]['Balance'] if not audited_rows.empty else 0.0
-            
-            # 6. Display Top-Level Metrics
+        with st.expander("View Cumulative Ledger", expanded=True):
+            ledger_df = active_shutdown['ledger_df']
+            current_balance = active_shutdown['balance']
+
+            # Display Top-Level Metrics
             m1, m2 = st.columns([1, 3])
             with m1:
                 if current_balance < -1.0:
@@ -113,29 +101,42 @@ with tab_audit:
                 elif current_balance > 1.0:
                     st.success(f"💰 Overpaid/Bonus\n# ${current_balance:,.2f}")
                 else:
-                    st.info(f"✅ Settled\n# $0.00")
-            
+                    st.info("✅ Settled\n# $0.00")
+
+                if active_shutdown.get('can_mark_reconciled'):
+                    if st.button(
+                        "✅ Mark Shutdown Reconciled",
+                        key=f"mark_reconciled_{active_shutdown['episode_start']}",
+                        help="Regular pay has resumed. Click if you have verified your backpay and want to close this shutdown ledger."
+                    ):
+                        models.mark_shutdown_reconciled(
+                            active_shutdown['episode_start'],
+                            active_shutdown['episode_end']
+                        )
+                        st.rerun()
+
             with m2:
                 # Simple style map for the dataframe
                 def highlight_status(val):
-                    if "Gov Owes" in val: return 'background-color: rgba(255, 75, 75, 0.25);'
-                    if "Backpay" in val: return 'background-color: rgba(39, 174, 96, 0.25);'
+                    if "Gov Owes" in str(val): return 'background-color: rgba(255, 75, 75, 0.25);'
+                    if "Backpay" in str(val): return 'background-color: rgba(39, 174, 96, 0.25);'
                     return ''
 
+                fmt_money_opt = lambda v: f"${v:,.2f}" if pd.notna(v) else "—"
                 st.dataframe(
                     ledger_df.style.format({
-                        "Expected": "${:,.2f}", 
-                        "Actual": "${:,.2f}", 
-                        "Diff": "${:,.2f}", 
-                        "Balance": "${:,.2f}"
+                        "Expected": fmt_money_opt,
+                        "Actual": fmt_money_opt,
+                        "Diff": fmt_money_opt,
+                        "Balance": fmt_money_opt
                     }).map(highlight_status, subset=['Status']),
                     width="stretch",
                     hide_index=True
                 )
-        else:
-            st.warning("No paystubs found to generate ledger.")
-            
-    st.divider()
+                if ledger_df['Status'].astype(str).str.contains("Std Sched Est.", regex=False).any():
+                    st.caption("ℹ️ Rows marked **(Std Sched Est.)** use your Standard Schedule. Save actual shifts/OT below in Deep Dive Audit for exact backpay tracking.")
+
+        st.divider()
 
     # ==========================
     # Begin Deep Dive Audit code
@@ -712,6 +713,71 @@ with tab_graphs:
                 st.caption("Note: 'Holiday Worked' is generally excluded as it is a premium shift, not FLSA overtime > 40hrs.")
         else:
             st.warning(f"No earnings data found for {tax_year}.")
+
+        st.divider()
+
+        # ==========================
+        # Government Shutdown History
+        # ==========================
+        st.subheader("🏛️ Government Shutdown History")
+        hist_episodes = logic.detect_shutdown_episodes()
+        if not hist_episodes:
+            st.info("No government shutdowns detected in your paystub history.")
+        else:
+            def highlight_hist_status(val):
+                s = str(val)
+                if "Gov Owes" in s or "Shutdown Check" in s:
+                    return 'background-color: rgba(255, 75, 75, 0.25);'
+                if "Backpay" in s:
+                    return 'background-color: rgba(39, 174, 96, 0.25);'
+                return ''
+
+            fmt_hist_money = lambda v: f"${v:,.2f}" if pd.notna(v) else "—"
+
+            for ep in reversed(hist_episodes):
+                ep_df = ep['ledger_df']
+                pp_count = len(ep_df)
+                if ep['is_active']:
+                    bal_txt = f"Gov Owes ${abs(ep['balance']):,.2f}" if ep['balance'] < -1.0 else "In Progress"
+                    exp_label = f"🏛️ {ep['label']} — ⚠️ Active ({bal_txt})"
+                elif ep['settled_reason'] == "manual":
+                    exp_label = f"🏛️ {ep['label']} — ✅ Reconciled Manually ({pp_count} Pay Periods)"
+                elif not ep['has_schedule_data']:
+                    exp_label = f"🏛️ {ep['label']} — 📜 Historical ({pp_count} Pay Periods)"
+                else:
+                    exp_label = f"🏛️ {ep['label']} — ✅ Settled (Peak Owed: ${ep['peak_owed']:,.2f})"
+
+                with st.expander(exp_label, expanded=False):
+                    if ep['has_schedule_data']:
+                        s1, s2, s3 = st.columns(3)
+                        s1.metric("Pay Periods Impacted", str(pp_count))
+                        s2.metric("Peak Shortfall Owed", f"${ep['peak_owed']:,.2f}")
+                        final_lbl = "$0.00 (Settled)" if abs(ep['balance']) <= logic.SETTLED_TOLERANCE and ep['is_settled'] else f"${ep['balance']:+,.2f}"
+                        s3.metric("Final Net Balance", final_lbl)
+
+                        st.dataframe(
+                            ep_df.style.format({
+                                "Expected": fmt_hist_money,
+                                "Actual": fmt_hist_money,
+                                "Diff": fmt_hist_money,
+                                "Balance": fmt_hist_money,
+                            }).map(highlight_hist_status, subset=['Status']),
+                            width="stretch",
+                            hide_index=True
+                        )
+                    else:
+                        st.caption("Pre-tracker historical shutdown (no standard schedule or timesheets saved for this year). Showing official paystubs impacted.")
+                        pre_df = ep_df[['Period Ending', 'Actual', 'Status']].copy()
+                        st.dataframe(
+                            pre_df.style.format({"Actual": fmt_hist_money}).map(highlight_hist_status, subset=['Status']),
+                            width="stretch",
+                            hide_index=True
+                        )
+
+                    if ep['settled_reason'] == "manual":
+                        if st.button("↩️ Reopen Shutdown Reconciliation", key=f"reopen_{ep['episode_start']}"):
+                            models.unmark_shutdown_reconciled(ep['episode_start'])
+                            st.rerun()
 
 # --- TAB: YTD IN DETAIL ---
 with tab_ytd:

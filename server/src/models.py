@@ -51,6 +51,13 @@ def setup_database():
         leave_type TEXT, ojti_hours REAL DEFAULT 0, cic_hours REAL DEFAULT 0,
         UNIQUE(period_ending, day_date)
     )''')
+
+    # 4. Manual Shutdown Reconciliation Overrides
+    conn.execute('''CREATE TABLE IF NOT EXISTS shutdown_reconciliations (
+        episode_start TEXT PRIMARY KEY,
+        ended_period_ending TEXT NOT NULL,
+        reconciled_at TEXT NOT NULL
+    )''')
     conn.commit()
     conn.close()
 
@@ -249,14 +256,65 @@ def _pick_active_regular_rate(earnings_df):
 def get_reference_data(current_stub_id):
     """Finds best available rates/deductions (History Fallback Logic for Shutdowns)."""
     conn = get_db()
-    curr_earnings = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(current_stub_id,))
-    base_rate = _pick_active_regular_rate(curr_earnings)
-    
-    if base_rate > 0:
-        deductions = pd.read_sql("SELECT * FROM deductions WHERE paystub_id = ?", conn, params=(current_stub_id,))
-        conn.close()
-        return base_rate, deductions, curr_earnings
-    
+    if current_stub_id is not None and int(current_stub_id) > 0:
+        curr_earnings = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(int(current_stub_id),))
+        base_rate = _pick_active_regular_rate(curr_earnings)
+
+        if base_rate > 0:
+            deductions = pd.read_sql("SELECT * FROM deductions WHERE paystub_id = ?", conn, params=(int(current_stub_id),))
+            conn.close()
+            return base_rate, deductions, curr_earnings
+
+        stub_row = conn.execute("SELECT period_ending FROM paystubs WHERE id = ?", (int(current_stub_id),)).fetchone()
+        if stub_row:
+            pe = stub_row['period_ending']
+            prev_good = pd.read_sql("""
+                SELECT p.id AS paystub_id
+                FROM paystubs p
+                WHERE p.period_ending < ?
+                  AND EXISTS (
+                      SELECT 1 FROM earnings e
+                      WHERE e.paystub_id = p.id AND e.type LIKE '%Regular%' AND e.rate > 0
+                  )
+                ORDER BY p.period_ending DESC, p.id DESC
+                LIMIT 1
+            """, conn, params=(pe,))
+            next_good = pd.read_sql("""
+                SELECT p.id AS paystub_id
+                FROM paystubs p
+                WHERE p.period_ending > ?
+                  AND EXISTS (
+                      SELECT 1 FROM earnings e
+                      WHERE e.paystub_id = p.id AND e.type LIKE '%Regular%' AND e.rate > 0
+                  )
+                ORDER BY p.period_ending ASC, p.id ASC
+                LIMIT 1
+            """, conn, params=(pe,))
+
+            prev_id = int(prev_good.iloc[0]['paystub_id']) if not prev_good.empty else None
+            next_id = int(next_good.iloc[0]['paystub_id']) if not next_good.empty else None
+
+            prev_earn = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(prev_id,)) if prev_id else pd.DataFrame()
+            next_earn = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(next_id,)) if next_id else pd.DataFrame()
+            prev_rate = _pick_active_regular_rate(prev_earn) if not prev_earn.empty else 0.0
+            next_rate = _pick_active_regular_rate(next_earn) if not next_earn.empty else 0.0
+
+            # If the recovery stub immediately after a $0 shutdown check has the same base rate,
+            # use its earnings/deductions so new-FY CIP active during the shutdown is captured.
+            if prev_id and next_id and abs(next_rate - prev_rate) < 0.01 and next_rate > 0:
+                chosen_id, chosen_earn, chosen_rate = next_id, next_earn, next_rate
+            elif prev_id and prev_rate > 0:
+                chosen_id, chosen_earn, chosen_rate = prev_id, prev_earn, prev_rate
+            elif next_id and next_rate > 0:
+                chosen_id, chosen_earn, chosen_rate = next_id, next_earn, next_rate
+            else:
+                chosen_id, chosen_earn, chosen_rate = None, pd.DataFrame(), 0.0
+
+            if chosen_id:
+                chosen_ded = pd.read_sql("SELECT * FROM deductions WHERE paystub_id = ?", conn, params=(chosen_id,))
+                conn.close()
+                return chosen_rate, chosen_ded, chosen_earn
+
     last_good = pd.read_sql("""
         SELECT p.id AS paystub_id
         FROM paystubs p
@@ -313,3 +371,127 @@ def get_all_line_items():
     
     conn.close()
     return df_earn, df_ded
+
+def get_earnings_for_paystub(stub_id):
+    """Fetches earnings rows strictly belonging to a single paystub (no fallback)."""
+    conn = get_db()
+    df = pd.read_sql("SELECT * FROM earnings WHERE paystub_id = ?", conn, params=(int(stub_id),))
+    conn.close()
+    return df
+
+def get_reconciled_shutdowns():
+    """Returns {episode_start: ended_period_ending} for manually reconciled shutdown episodes."""
+    conn = get_db()
+    try:
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='shutdown_reconciliations'"
+        ).fetchone()
+        if not tbl:
+            return {}
+        rows = conn.execute(
+            "SELECT episode_start, ended_period_ending FROM shutdown_reconciliations"
+        ).fetchall()
+        return {r['episode_start']: r['ended_period_ending'] for r in rows}
+    finally:
+        conn.close()
+
+def mark_shutdown_reconciled(episode_start, ended_period_ending):
+    """Persists a manual reconciliation cutoff for a shutdown episode."""
+    setup_database()
+    conn = get_db()
+    try:
+        conn.execute(
+            """
+            INSERT INTO shutdown_reconciliations (episode_start, ended_period_ending, reconciled_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(episode_start) DO UPDATE SET
+                ended_period_ending = excluded.ended_period_ending,
+                reconciled_at = excluded.reconciled_at
+            """,
+            (episode_start, ended_period_ending, datetime.now().isoformat())
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def unmark_shutdown_reconciled(episode_start):
+    """Removes a manual reconciliation override so an episode can be re-evaluated automatically."""
+    conn = get_db()
+    try:
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='shutdown_reconciliations'"
+        ).fetchone()
+        if tbl:
+            conn.execute("DELETE FROM shutdown_reconciliations WHERE episode_start = ?", (episode_start,))
+            conn.commit()
+    finally:
+        conn.close()
+
+def get_shutdown_stub_signals():
+    """Returns chronological paystubs with aggregated shutdown detection signals in one query."""
+    setup_database()
+    conn = get_db()
+    try:
+        sql = """
+            SELECT
+                p.id,
+                p.pay_date,
+                p.period_ending,
+                p.net_pay,
+                p.gross_pay,
+                p.total_deductions,
+                p.agency,
+                p.remarks,
+                p.file_source,
+                p.pay_period_num,
+                COALESCE((
+                    SELECT SUM(COALESCE(e.hours_current, 0.0))
+                    FROM earnings e
+                    WHERE e.paystub_id = p.id
+                      AND e.type IN ('Regular', 'Change of Station', 'Admin', 'Holiday Leave', 'Time Off Award')
+                ), 0.0) AS base_hrs,
+                COALESCE((
+                    SELECT SUM(COALESCE(l.used_current, 0.0))
+                    FROM leave_balances l
+                    WHERE l.paystub_id = p.id
+                      AND (LOWER(l.type) LIKE '%lwop%' OR LOWER(l.type) LIKE '%without pay%')
+                ), 0.0) AS lwop_hrs,
+                COALESCE((
+                    SELECT COUNT(*)
+                    FROM timesheet_entry_v2 t
+                    WHERE t.period_ending = p.period_ending
+                      AND LOWER(COALESCE(t.leave_type, '')) = 'lwop'
+                ), 0) AS ts_lwop_days,
+                COALESCE((
+                    SELECT SUM(COALESCE(l.used_current, 0.0))
+                    FROM leave_balances l
+                    WHERE l.paystub_id = p.id
+                      AND (LOWER(l.type) LIKE '%shutdown%' OR LOWER(l.type) LIKE '%shutdn%' OR LOWER(l.type) LIKE '%furlough%')
+                ), 0.0) AS shutdown_leave_hrs,
+                COALESCE((
+                    SELECT SUM(ABS(COALESCE(e.hours_adjusted, 0.0)) + ABS(COALESCE(e.hours_current, 0.0)))
+                    FROM earnings e
+                    WHERE e.paystub_id = p.id
+                      AND (LOWER(e.type) LIKE '%shutdn%' OR LOWER(e.type) LIKE '%shutdown%')
+                ), 0.0) AS shutdown_retro_hrs,
+                COALESCE((
+                    SELECT SUM(ABS(COALESCE(e.amount_adjusted, 0.0)) + ABS(COALESCE(e.amount_current, 0.0)))
+                    FROM earnings e
+                    WHERE e.paystub_id = p.id
+                      AND (LOWER(e.type) LIKE '%shutdn%' OR LOWER(e.type) LIKE '%shutdown%')
+                ), 0.0) AS shutdown_retro_amt,
+                EXISTS (
+                    SELECT 1 FROM timesheet_entry_v2 t
+                    WHERE t.period_ending = p.period_ending
+                ) AS has_saved_ts,
+                EXISTS (
+                    SELECT 1 FROM user_schedule u
+                    WHERE u.year = CAST(SUBSTR(p.period_ending, 1, 4) AS INTEGER)
+                      AND u.is_workday = 1
+                ) AS has_year_sched
+            FROM paystubs p
+            ORDER BY p.period_ending ASC, p.id ASC
+        """
+        return pd.read_sql(sql, conn)
+    finally:
+        conn.close()
